@@ -5,3 +5,11 @@ node_modules/
 dist/
 build/
 *.log
+node_modules/
+.env
+.env.*
+!.env.example
+*.sqlite*
+admin-login.local.txt
+*.log
+

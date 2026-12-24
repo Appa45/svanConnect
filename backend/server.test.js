@@ -1,6 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const createApp=require('./server');
+const createApp=require('./server').createApp;
 test('account, moderation, privacy, discovery and feedback lifecycle',async t=>{
   const admin='a'.repeat(40);
   const photos=new Map();
@@ -23,10 +23,10 @@ test('account, moderation, privacy, discovery and feedback lifecycle',async t=>{
     const id=new URL(url).pathname.split('--/')[1].replace('.png','');
     return new Response(photos.get(id),{headers:{'content-type':'image/png'}});
   },async id=>({public_id:id,type:'authenticated',resource_type:'image',format:'png',version:1,bytes:100}));
-  const app=createApp(':memory:',admin,cloud);
+  const app=await createApp(uri,admin,cloud);
   const server=app.listen(0,'127.0.0.1');
   await require('node:events').once(server,'listening');
-  t.after(()=>{server.close();app.locals.db.close()});
+  t.after(async()=>{server.close();await app.locals.client.close()});
   async function call(method,path,token,body,status=200){
     const raw=Buffer.isBuffer(body);
     const res=await fetch('http://127.0.0.1:'+server.address().port+'/api/'+path,{
@@ -53,7 +53,7 @@ test('account, moderation, privacy, discovery and feedback lifecycle',async t=>{
     mobile:'9988776655',whatsapp:'9988776655',business:'Cool Water',category:'Water',description:'Water cans',
     address:'Hyderabad',locations:'Central',hours:'9-5',pricing:'50'},201);
   const path='providers/'+p.user.id;
-  require('./create-admin')(app.locals.db,'reviewer@example.org','test-reviewer-password');
+  await require('./create-admin')(app.locals.db,'reviewer@example.org','test-reviewer-password');
   const reviewer=await call('POST','auth/login',null,{email:'reviewer@example.org',password:'test-reviewer-password'});
   const queue=await call('GET','admin/providers',reviewer.token);
   assert.equal(queue[0].id,p.user.id);
@@ -161,15 +161,15 @@ test('missing Cloudinary credentials fail before sending any photo',async()=>{
 });
 
 test('one admin can sign in, restore, moderate and log out',async t=>{
-  const app=createApp(':memory:');
+  const app=await createApp(uri);
   const db=app.locals.db;
   const seed=require('./create-admin');
   const email='admin@svanconnect.local',password='test-only-password';
-  seed(db,email,password);
-  assert.throws(()=>seed(db,'second@example.org',password),/UNIQUE/);
+  await seed(db,email,password);
+  await assert.rejects(seed(db,'second@example.org',password),{code:11000});
   const server=app.listen(0,'127.0.0.1');
   await require('node:events').once(server,'listening');
-  t.after(()=>{server.close();db.close()});
+  t.after(async()=>{server.close();await app.locals.client.close()});
   const url='http://127.0.0.1:'+server.address().port+'/api';
   const login=pass=>fetch(url+'/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password:pass})});
   assert.equal((await login('incorrect')).status,401);
@@ -185,25 +185,25 @@ test('one admin can sign in, restore, moderate and log out',async t=>{
 });
 
 test('nearby by saved area or PIN, explicit place overrides, and global search',async t=>{
-  const app=createApp(':memory:');
+  const app=await createApp(uri);
   const db=app.locals.db;
   const server=app.listen(0,'127.0.0.1');
   await require('node:events').once(server,'listening');
-  t.after(()=>{server.close();db.close()});
+  t.after(async()=>{server.close();await app.locals.client.close()});
   const api='http://127.0.0.1:'+server.address().port+'/api';
   const user={name:'Test',role:'user',email:'near@example.org',mobile:'9876543210',password:'password1',
     confirm:'password1',terms:'yes',city:'Hyderabad',area:'Hyderabad',pin:'500047'};
   const login=await fetch(api+'/auth/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(user)});
   const {token}=await login.json();
   const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
-  const add=db.prepare("INSERT INTO accounts(role,profile,status) VALUES('provider',?,?)");
+  let next=100;
   for(const [business,address,locations,pin,status='approved'] of [
     ['Auto','Malkajgiri','Malkajgiri','500047'],
     ['Cab','Road 7, Madhapur, Hyderabad','Madhapur, Jubilee Hills','500081'],
     ['Water','Kondapur, Hyderabad','Kondapur; Gachibowli','500084'],
     ['City cab','Indiranagar, Bengaluru','Indiranagar','560038'],
     ['Hidden','Malkajgiri','Madhapur','500047','pending']
-  ])add.run(JSON.stringify({business,address,locations,pin,category:'Transport',description:'Local'}),status);
+  ])await db.collection('accounts').insertOne({id:++next,email:next+'@example.org',role:'provider',profile:{business,address,locations,pin,category:'Transport',description:'Local'},status});
   async function find(q,expected){
     const response=await fetch(api+'/providers?'+q,{headers});
     assert.equal(response.status,200);
@@ -226,4 +226,36 @@ test('nearby by saved area or PIN, explicit place overrides, and global search',
   assert.equal(changed.status,200);
   await find('nearby=true',['Cab']);
   await find('nearby=true&location=Kondapur',['Water']);
+});
+
+const {MongoClient}=require('mongodb');
+const {spawn}=require('node:child_process');
+const fs=require('node:fs');
+const path=require('node:path');
+const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'svan-test-'));
+const port=35000+Math.floor(Math.random()*10000);
+const host='127.0.0.1:'+port;
+const uri='mongodb://'+host+'/?directConnection=true';
+let child,client;
+test.before(async()=>{
+ child=spawn(process.env.MONGOD||'mongod',['--dbpath',dir,'--port',String(port),'--bind_ip','127.0.0.1','--replSet','sandbox','--logpath',path.join(dir,'server.log')],{windowsHide:true});
+ child.on('error',e=>console.error(e.message));
+ client=new MongoClient(uri,{serverSelectionTimeoutMS:8000});
+ await client.connect();
+ if(child.exitCode!==null||!(await client.db('admin').command({getCmdLineOpts:1})).argv.includes(dir))throw Error('Unexpected Mongo instance');
+ await client.db('admin').command({replSetInitiate:{_id:'sandbox',members:[{_id:0,host}]}});
+ for(let i=0;i<100;i++){
+   if((await client.db('admin').command({hello:1})).isWritablePrimary)return;
+   await new Promise(resolve=>setTimeout(resolve,100));
+ }
+ throw Error('Replica set unavailable');
+});
+test.beforeEach(async()=>{await client.db('svanconnect').dropDatabase()});
+test.after(async()=>{
+ await client.close();
+ if(child.pid&&child.exitCode===null){
+   const exit=require('node:events').once(child,'exit');
+   child.kill(); await exit;
+ }
+ fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
 });
